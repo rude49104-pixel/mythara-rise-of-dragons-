@@ -1,5 +1,5 @@
 {
- "ver": "cadc30f2",
+ "ver": "3fb7b36e",
  "gzParts": [
   {
    "url": "assets/wasm-cadc30f2.gz.0.bin",
@@ -17,7 +17,7 @@
  "gzSize": 9519862,
  "wasmUrl": "assets/index.wasm",
  "wasmSize": 32012415,
- "pck": "assets/index-cadc30f2.pck",
+ "pck": "assets/index-3fb7b36e.pck",
  "pckFallback": "assets/index.pck",
- "pckSize": 4858216
+ "pckSize": 4859688
 }
