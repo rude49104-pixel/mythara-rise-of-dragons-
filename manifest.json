@@ -1,0 +1,23 @@
+{
+ "ver": "cadc30f2",
+ "gzParts": [
+  {
+   "url": "assets/wasm-cadc30f2.gz.0.bin",
+   "size": 4194304
+  },
+  {
+   "url": "assets/wasm-cadc30f2.gz.1.bin",
+   "size": 4194304
+  },
+  {
+   "url": "assets/wasm-cadc30f2.gz.2.bin",
+   "size": 1131254
+  }
+ ],
+ "gzSize": 9519862,
+ "wasmUrl": "assets/index.wasm",
+ "wasmSize": 32012415,
+ "pck": "assets/index-cadc30f2.pck",
+ "pckFallback": "assets/index.pck",
+ "pckSize": 4858216
+}

@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
+<meta http-equiv="Cache-Control" content="no-cache">
+<title>Mythara: Rise of Dragons — Game RPG Fiksi di Browser</title>
+<meta name="description" content="Game RPG fantasi fiksi yang langsung dimainkan di browser.">
+<link rel="icon" type="image/png" href="assets/index.icon.png">
+<link rel="apple-touch-icon" href="assets/index.apple-touch-icon.png">
+<style>
+html,body{margin:0;padding:0;border:0;height:100%}
+body{color:#fff;background:radial-gradient(ellipse at center,#1d2b1e 0%,#0b120c 75%);overflow:hidden;touch-action:none;font-family:system-ui,sans-serif}
+/* Canvas SELALU rasio landscape 16:9 terpusat, walau HP masih portrait. */
+#canvas{display:block;position:absolute!important;left:50%!important;top:50%!important;transform:translate(-50%,-50%);
+width:min(100vw,177.78vh)!important;height:min(56.25vw,100vh)!important;
+box-shadow:0 0 60px rgba(0,0,0,.65)}
+#canvas:focus{outline:none}
+#rotate{display:none;position:fixed;left:50%;top:14px;transform:translateX(-50%);z-index:5;
+background:rgba(13,26,14,.92);border:1px solid #57b25e;color:#e8f2e4;border-radius:14px;
+padding:10px 18px;font-size:15px;font-weight:600;text-align:center;max-width:88vw;pointer-events:none}
+@media (orientation:portrait){#rotate{display:block}}
+#status{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:14px;background:radial-gradient(ellipse at center,#1d2b1e 0%,#101812 70%);z-index:2;text-align:center;padding:20px;box-sizing:border-box}
+#status h1{font-size:clamp(22px,5vw,40px);margin:0;color:#f3d27a;letter-spacing:1px}
+#status .sub{color:#b9cdb4;font-size:14px;margin:0}
+#bar-wrap{width:min(520px,86vw);height:18px;background:#263326;border:1px solid #4a6b45;border-radius:10px;overflow:hidden}
+#bar{height:100%;width:0%;background:linear-gradient(90deg,#57b25e,#a8e063);transition:width .2s}
+#bar.pulse{animation:pulse 1.1s ease-in-out infinite alternate}
+@keyframes pulse{from{filter:brightness(.75)}to{filter:brightness(1.25)}}
+#status-text{font-size:16px;color:#e8f2e4}
+#status-tip{font-size:13px;color:#9db894;min-height:18px}
+#status-notice{display:none;background:#5b3943;border-radius:.5rem;border:1px solid #9b3943;color:#e0e0e0;line-height:1.3;padding:1rem;max-width:86vw}
+#retry-btn{display:none;background:#57b25e;color:#0d1a0e;border:0;border-radius:.5rem;padding:.7rem 1.6rem;font-size:16px;font-weight:700;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="canvas">Browser tidak mendukung canvas.</canvas>
+<div id="rotate">📱 Putar HP ke landscape — ketuk layar untuk layar penuh</div>
+<div id="status">
+  <h1>Mythara: Rise of Dragons</h1>
+  <p class="sub">Game RPG fantasi fiksi — langsung main di browser, putar HP landscape.</p>
+  <div id="bar-wrap"><div id="bar"></div></div>
+  <div id="status-text">Menyiapkan…</div>
+  <div id="status-tip"></div>
+  <div id="status-notice"></div>
+  <button id="retry-btn" type="button">Coba lagi</button>
+</div>
+<script>
+'use strict';
+const CFG = {"ver": "cadc30f2", "gzParts": [{"url": "assets/wasm-cadc30f2.gz.0.bin", "size": 4194304}, {"url": "assets/wasm-cadc30f2.gz.1.bin", "size": 4194304}, {"url": "assets/wasm-cadc30f2.gz.2.bin", "size": 1131254}], "gzSize": 9519862, "wasmUrl": "assets/index.wasm", "wasmSize": 32012415, "pck": "assets/index-cadc30f2.pck", "pckFallback": "assets/index.pck", "pckSize": 4858216};
+const bar = document.getElementById('bar');
+const statusText = document.getElementById('status-text');
+const statusTip = document.getElementById('status-tip');
+const tips = [
+  'Unduhan pertama saja yang besar — kunjungan berikutnya dari cache.',
+  'Tips: serang 3x beruntun untuk combo lompat berputar.',
+  'Tips: mode Full Auto berburu dan menjual loot sendiri.',
+  'Tips: refine di pandai besi Bram sampai +10.',
+  'Tips: boss di atas levelmu dihindari bot secara otomatis.'
+];
+let tipIdx = 0;
+statusTip.textContent = tips[0];
+setInterval(() => { tipIdx = (tipIdx + 1) % tips.length; statusTip.textContent = tips[tipIdx]; }, 4000);
+
+// Mode aman (mentah, tanpa dekompresi gzip): dipilih tombol coba lagi
+// setelah start macet, disimpan agar kunjungan berikutnya langsung aman.
+const urlParams = new URLSearchParams(location.search);
+let rawMode = urlParams.get('mode') === 'raw';
+try {
+  if (localStorage.getItem('mythara_loader_mode') === 'raw') rawMode = true;
+} catch (e) {}
+
+// Fase nyata setelah unduhan: 100% bukan akhir — mesin masih
+// didekompresi/dikompilasi lalu dunia dimulai. Tampilkan fase + detik
+// berjalan, jangan biarkan 100% diam tanpa penjelasan.
+let phase = 'Mengunduh';
+let phaseSince = Date.now();
+let downloadDone = false;
+let startDone = false;
+let startFailed = false;
+let watchdogTimer = null;
+const WATCHDOG_MS = window.__MYTHARA_WATCHDOG_MS || 40000;
+function setPhase(p) {
+  if (phase === p) return;
+  phase = p;
+  phaseSince = Date.now();
+  renderStatus();
+}
+function renderStatus() {
+  if (startDone || startFailed) return;
+  let loaded = 0;
+  for (const k in perFile) loaded += perFile[k];
+  const pct = Math.min(100, Math.floor(loaded / totalBytes * 100));
+  bar.style.width = pct + '%';
+  if (loaded >= totalBytes) {
+    bar.classList.add('pulse');
+    const secs = Math.floor((Date.now() - phaseSince) / 1000);
+    statusText.textContent = phase + '… ' + secs + ' dtk' +
+      (phase === 'Memulai dunia'
+        ? ' (HP menyiapkan mesin game, bisa belasan detik)'
+        : '');
+  } else {
+    bar.classList.remove('pulse');
+    statusText.textContent = 'Mengunduh ' + pct + '% — ' +
+      (loaded / 1048576).toFixed(1) + ' / ' +
+      (totalBytes / 1048576).toFixed(1) + ' MB';
+  }
+}
+setInterval(renderStatus, 500);
+async function retrySafeMode() {
+  try { localStorage.setItem('mythara_loader_mode', 'raw'); } catch (e) {}
+  try {
+    if (window.caches && caches.keys) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map(k => caches.delete(k)));
+    }
+  } catch (e) {}
+  location.replace(location.pathname + '?r=' + Date.now() + '&mode=raw');
+}
+function showRetry(message) {
+  const n = document.getElementById('status-notice');
+  n.style.display = 'block';
+  n.textContent = message;
+  const btn = document.getElementById('retry-btn');
+  btn.textContent = 'Coba lagi (mode aman)';
+  btn.style.display = 'block';
+  btn.onclick = retrySafeMode;
+}
+function showFailure(err) {
+  if (startDone || startFailed) return;
+  startFailed = true;
+  if (watchdogTimer) clearTimeout(watchdogTimer);
+  console.error(err);
+  statusText.textContent = 'Gagal memulai game.';
+  showRetry((err instanceof Error ? err.message : String(err)) +
+    ' — ketuk Coba lagi: cache dibersihkan dan game dimuat mode aman ' +
+    '(tanpa dekompresi, lebih ringan di memori HP).');
+}
+window.__mytharaStartError = showFailure;
+window.__mytharaSetPhase = setPhase;
+window.__mytharaStarted = function () {
+  startDone = true;
+  if (watchdogTimer) clearTimeout(watchdogTimer);
+};
+function armWatchdog() {
+  if (watchdogTimer) return;
+  watchdogTimer = setTimeout(function () {
+    if (startDone || startFailed) return;
+    showRetry('Mesin game belum juga terbuka setelah unduhan selesai ' +
+      '(biasanya memori HP penuh saat menyiapkan mesin). ' +
+      'Tunggu sebentar lagi, atau ketuk Coba lagi untuk mode aman.');
+  }, WATCHDOG_MS);
+}
+
+// Progres per-file: retry mengulang hitungan file itu saja, tidak dobel.
+let totalBytes = (rawMode ? CFG.wasmSize : CFG.gzSize) + CFG.pckSize;
+const perFile = {};
+function reportProgress(stage) {
+  if (stage) statusTip.textContent = stage;
+  renderStatus();
+}
+const nativeFetch = window.fetch.bind(window);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// Unduh utuh dengan retry+backoff. Percobaan 1 boleh dari cache; retry
+// bypass cache supaya entri rusak/terpotong tidak dipakai berulang.
+// Ukuran diverifikasi persis sebelum byte diterima.
+async function fetchWhole(url, expectedSize, label) {
+  const cacheModes = ['force-cache', 'reload', 'no-store', 'reload'];
+  let lastErr = null;
+  for (let attempt = 0; attempt < cacheModes.length; attempt++) {
+    let stallTimer = null;
+    try {
+      if (attempt > 0) {
+        perFile[url] = 0;
+        reportProgress('Mengulang unduhan ' + label);
+        await sleep([0, 600, 1500, 3000][attempt]);
+      }
+      // Timeout diam 30 dtk: koneksi macet tidak menggantung tanpa batas.
+      const ctrl = (typeof AbortController !== 'undefined')
+        ? new AbortController() : null;
+      const armStall = () => {
+        if (!ctrl) return;
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => ctrl.abort(), 30000);
+      };
+      armStall();
+      const r = await nativeFetch(url, {
+        cache: cacheModes[attempt],
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (!r.ok) { clearTimeout(stallTimer); throw new Error('HTTP ' + r.status); }
+      let buf;
+      if (r.body && r.body.getReader) {
+        const reader = r.body.getReader();
+        const chunks = [];
+        let got = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          armStall();
+          if (done) break;
+          chunks.push(value);
+          got += value.length;
+          perFile[url] = Math.min(got, expectedSize || got);
+          reportProgress();
+        }
+        buf = new Uint8Array(got);
+        let off = 0;
+        for (const c of chunks) { buf.set(c, off); off += c.length; }
+      } else {
+        buf = new Uint8Array(await r.arrayBuffer());
+        perFile[url] = buf.length;
+        reportProgress();
+      }
+      if (expectedSize && buf.length !== expectedSize) {
+        throw new Error('ukuran ' + buf.length + ' != ' + expectedSize);
+      }
+      clearTimeout(stallTimer);
+      return buf;
+    } catch (e) {
+      clearTimeout(stallTimer);
+      lastErr = e;
+      console.warn('[mythara-loader] ' + label + ' percobaan ' + (attempt + 1) +
+        ' gagal: ' + (e && e.message));
+    }
+  }
+  throw new Error('Tahap ' + label + ' gagal setelah 4 percobaan (' +
+    (lastErr && lastErr.message) + ')');
+}
+function checkMagic(buf, magic, label) {
+  for (let i = 0; i < magic.length; i++) {
+    if (buf[i] !== magic.charCodeAt(i)) throw new Error(label + ' rusak (magic salah)');
+  }
+}
+async function loadWasmRaw() {
+  totalBytes = CFG.wasmSize + CFG.pckSize;
+  setPhase('Mengunduh');
+  const buf = await fetchWhole(CFG.wasmUrl, CFG.wasmSize, 'mesin game (mentah)');
+  checkMagic(buf, '\0asm', 'Mesin game');
+  return buf;
+}
+async function loadWasm() {
+  if (rawMode || typeof DecompressionStream === 'undefined') {
+    return loadWasmRaw();
+  }
+  try {
+    let parts = await Promise.all(CFG.gzParts.map((p, i) =>
+      fetchWhole(p.url, p.size, 'mesin game bagian ' + (i + 1))));
+    let joined = new Uint8Array(CFG.gzSize);
+    let off = 0;
+    for (const p of parts) { joined.set(p, off); off += p.length; }
+    parts = null; // bebaskan sebelum dekompresi (puncak memori HP)
+    setPhase('Menyiapkan mesin game');
+    const stream = new Blob([joined]).stream()
+      .pipeThrough(new DecompressionStream('gzip'));
+    joined = null;
+    const buf = new Uint8Array(await new Response(stream).arrayBuffer());
+    if (buf.length !== CFG.wasmSize) {
+      throw new Error('hasil dekompresi ' + buf.length + ' != ' + CFG.wasmSize);
+    }
+    checkMagic(buf, '\0asm', 'Mesin game');
+    return buf;
+  } catch (e) {
+    console.warn('[mythara-loader] jalur gzip gagal, fallback mentah: ' + e.message);
+    for (const p of CFG.gzParts) perFile[p.url] = 0;
+    return loadWasmRaw();
+  }
+}
+async function loadPck() {
+  try {
+    const buf = await fetchWhole(CFG.pck, CFG.pckSize, 'data game');
+    checkMagic(buf, 'GDPC', 'Data game');
+    return buf;
+  } catch (e) {
+    console.warn('[mythara-loader] pck berversi gagal, coba kanonis: ' + e.message);
+    perFile[CFG.pck] = 0;
+    const buf = await fetchWhole(CFG.pckFallback, CFG.pckSize, 'data game (cadangan)');
+    checkMagic(buf, 'GDPC', 'Data game');
+    return buf;
+  }
+}
+// Prefetch paralel sejak halaman dibuka; engine tinggal menunggu janji ini.
+// Buffer sekali-pakai: referensi dilepas saat diserahkan ke engine agar
+// GC membebaskannya selama kompilasi wasm (puncak memori HP lebih rendah).
+let wasmPromise = loadWasm();
+let pckPromise = loadPck();
+let wasmReady = false;
+let pckReady = false;
+function checkDownloadDone() {
+  if (wasmReady && pckReady && !downloadDone) {
+    downloadDone = true;
+    setPhase('Memulai dunia');
+    armWatchdog();
+  }
+}
+wasmPromise.then(() => { wasmReady = true; checkDownloadDone(); },
+  () => {});
+pckPromise.then(() => { pckReady = true; checkDownloadDone(); },
+  () => {});
+window.fetch = async function (input, init) {
+  const rawUrl = typeof input === 'string' ? input : input.url;
+  const url = rawUrl.split('?')[0];
+  if (url.endsWith('.wasm') && wasmPromise) {
+    const p = wasmPromise;
+    wasmPromise = null;
+    const buf = await p;
+    return new Response(buf, { headers: { 'Content-Type': 'application/wasm' } });
+  }
+  if (url.endsWith('.pck') && pckPromise) {
+    const p = pckPromise;
+    pckPromise = null;
+    const buf = await p;
+    return new Response(buf, { headers: { 'Content-Type': 'application/octet-stream' } });
+  }
+  return nativeFetch(input, init);
+};
+reportProgress();
+// Paksa landscape: coba kunci orientasi; browser HP umumnya hanya
+// mengizinkan setelah fullscreen + gestur pengguna, jadi ulangi saat tap pertama.
+async function lockLandscape() {
+  try {
+    if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+      await document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+    }
+  } catch (e) {}
+  try {
+    if (screen.orientation && screen.orientation.lock) {
+      await screen.orientation.lock('landscape').catch(() => {});
+    }
+  } catch (e) {}
+}
+if (screen.orientation && screen.orientation.lock) {
+  screen.orientation.lock('landscape').catch(() => {});
+}
+let lockTried = false;
+function firstTap() {
+  if (lockTried) return;
+  lockTried = true;
+  lockLandscape();
+}
+window.addEventListener('pointerdown', firstTap, { passive: true });
+window.addEventListener('touchstart', firstTap, { passive: true });
+document.addEventListener('fullscreenchange', () => {
+  if (document.fullscreenElement && screen.orientation && screen.orientation.lock) {
+    screen.orientation.lock('landscape').catch(() => {});
+  }
+});
+</script>
+<script src="assets/index.js?v=cadc30f2"></script>
+<script>
+(function () {
+  const GODOT_CONFIG = {
+    args: [], canvasResizePolicy: 1, emscriptenPoolSize: 8,
+    ensureCrossOriginIsolationHeaders: true, executable: 'assets/index',
+    experimentalVK: false,
+    fileSizes: { 'assets/index.pck': CFG.pckSize, 'assets/index.wasm': CFG.wasmSize },
+    focusCanvas: true, gdextensionLibs: [], godotPoolSize: 4
+  };
+  const engine = new Engine(GODOT_CONFIG);
+  const fail = window.__mytharaStartError;
+  const missing = Engine.getMissingFeatures({ threads: false });
+  if (missing.length !== 0) {
+    fail(new Error('Fitur browser kurang: ' + missing.join(', ')));
+    return;
+  }
+  engine.startGame({
+    onProgress: function (current, total) {
+      if (total > 0 && current >= total) {
+        window.__mytharaSetPhase('Memulai dunia');
+      }
+    }
+  }).then(function () {
+    window.__mytharaStarted();
+    const s = document.getElementById('status');
+    if (s) s.remove();
+  }, fail);
+}());
+</script>
+</body>
+</html>
