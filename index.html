@@ -47,7 +47,19 @@ padding:10px 18px;font-size:15px;font-weight:600;text-align:center;max-width:88v
 </div>
 <script>
 'use strict';
-const CFG = {"ver": "47be6ac9", "gzParts": [{"url": "assets/wasm-cadc30f2.gz.0.bin", "size": 4194304}, {"url": "assets/wasm-cadc30f2.gz.1.bin", "size": 4194304}, {"url": "assets/wasm-cadc30f2.gz.2.bin", "size": 1131254}], "gzSize": 9519862, "wasmUrl": "assets/index.wasm", "wasmSize": 32012415, "pck": "assets/index-47be6ac9.pck", "pckFallback": "assets/index.pck", "pckSize": 5651832};
+/* Loader v4 hemat memori (GitHub Pages).
+   Masalah v3: semua potongan base64 diunduh PARALEL, digabung jadi satu
+   string raksasa, atob() membuat string biner kedua, lalu disalin lagi ke
+   Uint8Array — untuk wasm+pck sekaligus puncak memorinya >150 MB dan
+   WebView HP menyerah (mode aman v3 sama beratnya).
+   v4: SEKUENSIAL dan streaming. Potongan base64 dibaca per potongan
+   jaringan, di-decode per kuartet langsung ke tujuan akhir:
+   wasm -> DecompressionStream -> buffer wasm; pck -> buffer pck.
+   Tidak ada string raksasa, tidak ada salinan utuh. Pck baru diunduh
+   saat engine memintanya (setelah wasm diserahkan untuk kompilasi),
+   jadi kedua buffer tidak ditahan bersamaan selama unduhan. */
+const CFG = {"ver": "47be6ac9", "gzParts": [{"url": "assets/wasm-cadc30f2.gz.0.bin", "size": 4194304, "b64": 4}, {"url": "assets/wasm-cadc30f2.gz.1.bin", "size": 4194304, "b64": 4}, {"url": "assets/wasm-cadc30f2.gz.2.bin", "size": 1131254, "b64": 2}], "gzSize": 9519862, "wasmSize": 32012415, "pck": "assets/index.pck", "pckB64": 6, "pckSize": 5651832};
+const LOADER_VER = 'v4-hemat';
 const bar = document.getElementById('bar');
 const statusText = document.getElementById('status-text');
 const statusTip = document.getElementById('status-tip');
@@ -62,252 +74,286 @@ let tipIdx = 0;
 statusTip.textContent = tips[0];
 setInterval(() => { tipIdx = (tipIdx + 1) % tips.length; statusTip.textContent = tips[tipIdx]; }, 4000);
 
-// Mode aman (mentah, tanpa dekompresi gzip): dipilih tombol coba lagi
-// setelah start macet, disimpan agar kunjungan berikutnya langsung aman.
 const urlParams = new URLSearchParams(location.search);
-let rawMode = urlParams.get('mode') === 'raw';
-try {
-  if (localStorage.getItem('mythara_loader_mode') === 'raw') rawMode = true;
-} catch (e) {}
+const hematMode = urlParams.get('mode') === 'hemat';
+try { localStorage.removeItem('mythara_loader_mode'); } catch (e) {}
 
-// Fase nyata setelah unduhan: 100% bukan akhir — mesin masih
-// didekompresi/dikompilasi lalu dunia dimulai. Tampilkan fase + detik
-// berjalan, jangan biarkan 100% diam tanpa penjelasan.
-let phase = 'Mengunduh';
+let stage = 'menyiapkan loader';
+let phase = 'Mengunduh mesin game';
 let phaseSince = Date.now();
-let downloadDone = false;
 let startDone = false;
 let startFailed = false;
 let watchdogTimer = null;
-const WATCHDOG_MS = window.__MYTHARA_WATCHDOG_MS || 40000;
+const WATCHDOG_MS = window.__MYTHARA_WATCHDOG_MS || 60000;
 function setPhase(p) {
   if (phase === p) return;
   phase = p;
   phaseSince = Date.now();
   renderStatus();
 }
+// Total byte base64 yang benar-benar diunduh dari Pages.
+const totalBytes = 19170780;
+let loadedBytes = 0;
 function renderStatus() {
   if (startDone || startFailed) return;
-  let loaded = 0;
-  for (const k in perFile) loaded += perFile[k];
-  const pct = Math.min(100, Math.floor(loaded / totalBytes * 100));
+  const pct = Math.min(100, Math.floor(loadedBytes / totalBytes * 100));
   bar.style.width = pct + '%';
-  if (loaded >= totalBytes) {
+  if (loadedBytes >= totalBytes) {
     bar.classList.add('pulse');
     const secs = Math.floor((Date.now() - phaseSince) / 1000);
-    statusText.textContent = phase + '… ' + secs + ' dtk' +
-      (phase === 'Memulai dunia'
-        ? ' (HP menyiapkan mesin game, bisa belasan detik)'
-        : '');
+    statusText.textContent = phase + '… ' + secs + ' dtk';
   } else {
     bar.classList.remove('pulse');
-    statusText.textContent = 'Mengunduh ' + pct + '% — ' +
-      (loaded / 1048576).toFixed(1) + ' / ' +
+    statusText.textContent = phase + ' ' + pct + '% — ' +
+      (loadedBytes / 1048576).toFixed(1) + ' / ' +
       (totalBytes / 1048576).toFixed(1) + ' MB';
   }
 }
 setInterval(renderStatus, 500);
-async function retrySafeMode() {
-  try { localStorage.setItem('mythara_loader_mode', 'raw'); } catch (e) {}
+async function retryHemat() {
   try {
     if (window.caches && caches.keys) {
       const keys = await caches.keys();
       await Promise.all(keys.map(k => caches.delete(k)));
     }
   } catch (e) {}
-  location.replace(location.pathname + '?r=' + Date.now() + '&mode=raw');
+  location.replace(location.pathname + '?r=' + Date.now() + '&mode=hemat');
 }
 function showRetry(message) {
   const n = document.getElementById('status-notice');
   n.style.display = 'block';
   n.textContent = message;
   const btn = document.getElementById('retry-btn');
-  btn.textContent = 'Coba lagi (mode aman)';
+  btn.textContent = 'Coba lagi (mode hemat)';
   btn.style.display = 'block';
-  btn.onclick = retrySafeMode;
+  btn.onclick = retryHemat;
 }
+/* Diagnosis di layar: tahap + nama/pesan error + versi loader, supaya
+   screenshot berikutnya memberi tahu persis gagalnya di mana. */
 function showFailure(err) {
   if (startDone || startFailed) return;
   startFailed = true;
   if (watchdogTimer) clearTimeout(watchdogTimer);
   console.error(err);
-  statusText.textContent = 'Gagal memulai game.';
-  showRetry((err instanceof Error ? err.message : String(err)) +
-    ' — ketuk Coba lagi: cache dibersihkan dan game dimuat mode aman ' +
-    '(tanpa dekompresi, lebih ringan di memori HP).');
+  statusText.textContent = 'Gagal memuat game.';
+  const name = (err && err.name) ? err.name : 'Error';
+  const msg = (err instanceof Error) ? err.message : String(err);
+  showRetry('Tahap gagal: ' + stage + '. ' + name + ': ' + msg +
+    ' [loader ' + LOADER_VER + (hematMode ? ', mode hemat' : '') + ']' +
+    ' — ketuk Coba lagi: cache dibersihkan dan game dimuat ulang ' +
+    'sekuensial hemat memori.');
 }
 window.__mytharaStartError = showFailure;
 window.__mytharaSetPhase = setPhase;
+window.__mytharaSetStage = function (s) { stage = s; };
 window.__mytharaStarted = function () {
   startDone = true;
   if (watchdogTimer) clearTimeout(watchdogTimer);
 };
+window.addEventListener('error', function (ev) {
+  if (!startDone && ev && ev.message) showFailure(new Error(ev.message));
+});
+window.addEventListener('unhandledrejection', function (ev) {
+  if (!startDone) showFailure(ev.reason instanceof Error ? ev.reason : new Error(String(ev.reason)));
+});
 function armWatchdog() {
-  if (watchdogTimer) return;
+  if (watchdogTimer) clearTimeout(watchdogTimer);
   watchdogTimer = setTimeout(function () {
     if (startDone || startFailed) return;
-    showRetry('Mesin game belum juga terbuka setelah unduhan selesai ' +
-      '(biasanya memori HP penuh saat menyiapkan mesin). ' +
-      'Tunggu sebentar lagi, atau ketuk Coba lagi untuk mode aman.');
+    showRetry('Game belum juga terbuka pada tahap: ' + stage +
+      ' (biasanya memori HP penuh saat menyiapkan mesin game). ' +
+      'Tunggu sebentar lagi, atau ketuk Coba lagi untuk mode hemat.' +
+      ' [loader ' + LOADER_VER + ']');
   }, WATCHDOG_MS);
-}
-
-// Progres per-file: retry mengulang hitungan file itu saja, tidak dobel.
-let totalBytes = 19170780; // byte base64 yang benar-benar diunduh dari GitHub Pages
-const perFile = {};
-function reportProgress(stage) {
-  if (stage) statusTip.textContent = stage;
-  renderStatus();
 }
 const nativeFetch = window.fetch.bind(window);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// Unduh utuh dengan retry+backoff. Percobaan 1 boleh dari cache; retry
-// bypass cache supaya entri rusak/terpotong tidak dipakai berulang.
-// Ukuran diverifikasi persis sebelum byte diterima.
-async function fetchWhole(url, expectedSize, label) {
-  const cacheModes = ['force-cache', 'reload', 'no-store', 'reload'];
-  let lastErr = null;
-  for (let attempt = 0; attempt < cacheModes.length; attempt++) {
-    let stallTimer = null;
-    try {
-      if (attempt > 0) {
-        perFile[url] = 0;
-        reportProgress('Mengulang unduhan ' + label);
-        await sleep([0, 600, 1500, 3000][attempt]);
+/* Decoder base64 inkremental: terima potongan byte ASCII, keluarkan
+   byte hasil decode ke sink (async, menghormati backpressure).
+   Hanya menahan sisa <4 karakter + satu potongan keluaran. */
+const B64VAL = new Int16Array(128).fill(-1);
+(function () {
+  const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  for (let i = 0; i < abc.length; i++) B64VAL[abc.charCodeAt(i)] = i;
+})();
+function makeB64Decoder(sink) {
+  let carry = [];
+  let ended = false;
+  return {
+    async push(chunk) {
+      if (ended) return;
+      const out = new Uint8Array(((chunk.length + carry.length) >> 2) * 3 + 3);
+      let o = 0;
+      let q = carry;
+      for (let i = 0; i < chunk.length; i++) {
+        const c = chunk[i];
+        if (c === 61) { // '='
+          q.push(-2);
+        } else if (c < 128 && B64VAL[c] >= 0) {
+          q.push(B64VAL[c]);
+        } else {
+          continue; // whitespace dll.
+        }
+        if (q.length === 4) {
+          const pad = (q[3] === -2) ? ((q[2] === -2) ? 2 : 1) : 0;
+          const n = (q[0] << 18) | (q[1] << 12) |
+            ((pad === 2 ? 0 : q[2]) << 6) | (pad >= 1 ? 0 : q[3]);
+          out[o++] = (n >> 16) & 255;
+          if (pad < 2) out[o++] = (n >> 8) & 255;
+          if (pad < 1) out[o++] = n & 255;
+          q = [];
+          if (pad > 0) { ended = true; break; }
+        }
       }
-      // Timeout diam 30 dtk: koneksi macet tidak menggantung tanpa batas.
-      const ctrl = (typeof AbortController !== 'undefined')
-        ? new AbortController() : null;
-      const armStall = () => {
-        if (!ctrl) return;
-        clearTimeout(stallTimer);
-        stallTimer = setTimeout(() => ctrl.abort(), 30000);
-      };
+      carry = q;
+      if (o > 0) await sink(out.subarray(0, o));
+    },
+    finish(label) {
+      if (carry.length !== 0 && !ended) {
+        throw new Error(label + ' base64 terpotong (sisa ' + carry.length + ' karakter)');
+      }
+    }
+  };
+}
+/* Unduh daftar file .b64.0..n SEKUENSIAL, stream-decode ke sink.
+   Retry dilakukan di level tahap (loadWasm/loadPck), bukan per file,
+   supaya keadaan decoder/dekompresi selalu bersih. */
+async function streamB64(base, partCount, label, cacheMode, sink) {
+  const dec = makeB64Decoder(sink);
+  for (let i = 0; i < partCount; i++) {
+    stage = 'mengunduh ' + label + ' potongan ' + (i + 1) + '/' + partCount;
+    const url = base + '.b64.' + i;
+    const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    let stallTimer = null;
+    const armStall = () => {
+      if (!ctrl) return;
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => ctrl.abort(), 30000);
+    };
+    try {
       armStall();
       const r = await nativeFetch(url, {
-        cache: cacheModes[attempt],
+        cache: cacheMode,
         signal: ctrl ? ctrl.signal : undefined
       });
-      if (!r.ok) { clearTimeout(stallTimer); throw new Error('HTTP ' + r.status); }
-      let buf;
+      if (!r.ok) throw new Error('HTTP ' + r.status + ' pada ' + url);
       if (r.body && r.body.getReader) {
         const reader = r.body.getReader();
-        const chunks = [];
-        let got = 0;
         for (;;) {
           const { done, value } = await reader.read();
           armStall();
           if (done) break;
-          chunks.push(value);
-          got += value.length;
-          perFile[url] = Math.min(got, expectedSize || got);
-          reportProgress();
+          loadedBytes += value.length;
+          await dec.push(value);
+          renderStatus();
         }
-        buf = new Uint8Array(got);
-        let off = 0;
-        for (const c of chunks) { buf.set(c, off); off += c.length; }
       } else {
-        buf = new Uint8Array(await r.arrayBuffer());
-        perFile[url] = buf.length;
-        reportProgress();
+        const buf = new Uint8Array(await r.arrayBuffer());
+        loadedBytes += buf.length;
+        await dec.push(buf);
+        renderStatus();
       }
-      if (expectedSize && buf.length !== expectedSize) {
-        throw new Error('ukuran ' + buf.length + ' != ' + expectedSize);
-      }
+    } finally {
       clearTimeout(stallTimer);
-      return buf;
-    } catch (e) {
-      clearTimeout(stallTimer);
-      lastErr = e;
-      console.warn('[mythara-loader] ' + label + ' percobaan ' + (attempt + 1) +
-        ' gagal: ' + (e && e.message));
     }
   }
-  throw new Error('Tahap ' + label + ' gagal setelah 4 percobaan (' +
-    (lastErr && lastErr.message) + ')');
-}
-// GitHub Pages: file binary disimpan base64 berpotongan di repo (push
-// konektor hanya teks); loader mengunduh potongannya lalu men-decode.
-async function fetchB64(base, partCount, expectedSize, label) {
-  const texts = await Promise.all(Array.from({length: partCount}, (_, i) =>
-    fetchWhole(base + '.b64.' + i, null, label + ' potongan ' + (i + 1))));
-  let b64 = '';
-  const dec = new TextDecoder();
-  for (const t of texts) b64 += dec.decode(t);
-  const bin = atob(b64);
-  const buf = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
-  if (expectedSize && buf.length !== expectedSize) {
-    throw new Error(label + ' hasil decode ' + buf.length + ' != ' + expectedSize);
-  }
-  return buf;
+  dec.finish(label);
 }
 function checkMagic(buf, magic, label) {
   for (let i = 0; i < magic.length; i++) {
     if (buf[i] !== magic.charCodeAt(i)) throw new Error(label + ' rusak (magic salah)');
   }
 }
-async function loadWasmRaw() {
-  // Di GitHub Pages tidak ada wasm mentah; mode aman tetap jalur gzip+base64.
-  return loadWasmGz();
+async function loadWasmOnce(cacheMode) {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('browser tidak mendukung DecompressionStream');
+  }
+  stage = 'mengunduh + mendekompresi mesin game';
+  setPhase('Mengunduh mesin game');
+  const out = new Uint8Array(CFG.wasmSize);
+  let off = 0;
+  const ds = new DecompressionStream('gzip');
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+  let readErr = null;
+  const readPump = (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (off + value.length > out.length) {
+          throw new Error('hasil dekompresi melebihi ' + CFG.wasmSize + ' byte');
+        }
+        out.set(value, off);
+        off += value.length;
+      }
+    } catch (e) { readErr = e; }
+  })();
+  for (const part of CFG.gzParts) {
+    await streamB64(part.url, part.b64, 'mesin game', cacheMode,
+      async bytes => { await writer.write(bytes); });
+  }
+  stage = 'menyelesaikan dekompresi mesin game';
+  await writer.close();
+  await readPump;
+  if (readErr) throw readErr;
+  if (off !== CFG.wasmSize) {
+    throw new Error('hasil dekompresi ' + off + ' != ' + CFG.wasmSize);
+  }
+  checkMagic(out, '\0asm', 'Mesin game');
+  return out;
 }
-async function loadWasmGz() {
-  try {
-    const b64Counts = [4, 4, 2];
-    let parts = await Promise.all(CFG.gzParts.map((p, i) =>
-      fetchB64(p.url, b64Counts[i], p.size, 'mesin game bagian ' + (i + 1))));
-    let joined = new Uint8Array(CFG.gzSize);
-    let off = 0;
-    for (const p of parts) { joined.set(p, off); off += p.length; }
-    parts = null; // bebaskan sebelum dekompresi (puncak memori HP)
-    setPhase('Menyiapkan mesin game');
-    const stream = new Blob([joined]).stream()
-      .pipeThrough(new DecompressionStream('gzip'));
-    joined = null;
-    const buf = new Uint8Array(await new Response(stream).arrayBuffer());
-    if (buf.length !== CFG.wasmSize) {
-      throw new Error('hasil dekompresi ' + buf.length + ' != ' + CFG.wasmSize);
+async function loadPckOnce(cacheMode) {
+  stage = 'mengunduh data game';
+  setPhase('Mengunduh data game');
+  const out = new Uint8Array(CFG.pckSize);
+  let off = 0;
+  await streamB64(CFG.pck, CFG.pckB64, 'data game', cacheMode,
+    async bytes => {
+      if (off + bytes.length > out.length) {
+        throw new Error('data game melebihi ' + CFG.pckSize + ' byte');
+      }
+      out.set(bytes, off);
+      off += bytes.length;
+    });
+  if (off !== CFG.pckSize) {
+    throw new Error('data game hasil decode ' + off + ' != ' + CFG.pckSize);
+  }
+  checkMagic(out, 'GDPC', 'Data game');
+  return out;
+}
+async function withRetry(label, once) {
+  const modes = hematMode
+    ? ['reload', 'no-store', 'reload']
+    : ['force-cache', 'reload', 'no-store'];
+  let lastErr = null;
+  for (let attempt = 0; attempt < modes.length; attempt++) {
+    const loadedBefore = loadedBytes;
+    try {
+      if (attempt > 0) {
+        statusTip.textContent = 'Mengulang ' + label + ' (percobaan ' + (attempt + 1) + ')';
+        await sleep([0, 800, 2000][attempt]);
+      }
+      return await once(modes[attempt]);
+    } catch (e) {
+      lastErr = e;
+      loadedBytes = loadedBefore;
+      console.warn('[mythara-loader] ' + label + ' percobaan ' + (attempt + 1) +
+        ' gagal di tahap ' + stage + ': ' + (e && e.message));
     }
-    checkMagic(buf, '\0asm', 'Mesin game');
-    return buf;
-  } catch (e) {
-    console.warn('[mythara-loader] jalur gzip gagal: ' + e.message);
-    throw e;
   }
+  throw lastErr;
 }
-async function loadWasm() { return loadWasmGz(); }
-async function loadPck() {
-  try {
-    const buf = await fetchB64(CFG.pckFallback, 6, CFG.pckSize, 'data game');
-    checkMagic(buf, 'GDPC', 'Data game');
-    return buf;
-  } catch (e) {
-    console.warn('[mythara-loader] pck berversi gagal, coba kanonis: ' + e.message);
-    perFile[CFG.pck] = 0;
-    const buf = await fetchB64(CFG.pckFallback, 6, CFG.pckSize, 'data game (cadangan)');
-    checkMagic(buf, 'GDPC', 'Data game');
-    return buf;
-  }
-}
-// Prefetch paralel sejak halaman dibuka; engine tinggal menunggu janji ini.
-// Buffer sekali-pakai: referensi dilepas saat diserahkan ke engine agar
-// GC membebaskannya selama kompilasi wasm (puncak memori HP lebih rendah).
-let wasmPromise = loadWasm();
-let pckPromise = loadPck();
-let wasmReady = false;
-let pckReady = false;
-function checkDownloadDone() {
-  if (wasmReady && pckReady && !downloadDone) {
-    downloadDone = true;
-    setPhase('Memulai dunia');
-    armWatchdog();
-  }
-}
-wasmPromise.then(() => { wasmReady = true; checkDownloadDone(); },
-  () => {});
-pckPromise.then(() => { pckReady = true; checkDownloadDone(); },
-  () => {});
+/* Wasm diunduh segera. Pck LAZY: baru saat engine memintanya, setelah
+   wasm diserahkan untuk kompilasi — puncak memori jauh lebih rendah. */
+let wasmPromise = withRetry('mesin game', loadWasmOnce);
+wasmPromise.then(() => {
+  stage = 'mengompilasi mesin game';
+  setPhase('Menyiapkan mesin game');
+  armWatchdog();
+}, () => {});
+let pckPromise = null;
 window.fetch = async function (input, init) {
   const rawUrl = typeof input === 'string' ? input : input.url;
   const url = rawUrl.split('?')[0];
@@ -317,7 +363,15 @@ window.fetch = async function (input, init) {
     const buf = await p;
     return new Response(buf, { headers: { 'Content-Type': 'application/wasm' } });
   }
-  if (url.endsWith('.pck') && pckPromise) {
+  if (url.endsWith('.pck')) {
+    if (!pckPromise) {
+      pckPromise = withRetry('data game', loadPckOnce);
+      pckPromise.then(() => {
+        stage = 'memulai dunia';
+        setPhase('Memulai dunia');
+        armWatchdog();
+      }, () => {});
+    }
     const p = pckPromise;
     pckPromise = null;
     const buf = await p;
@@ -325,9 +379,8 @@ window.fetch = async function (input, init) {
   }
   return nativeFetch(input, init);
 };
-reportProgress();
-// Paksa landscape: coba kunci orientasi; browser HP umumnya hanya
-// mengizinkan setelah fullscreen + gestur pengguna, jadi ulangi saat tap pertama.
+renderStatus();
+// Paksa landscape: kunci orientasi setelah fullscreen + gestur pengguna.
 async function lockLandscape() {
   try {
     if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
